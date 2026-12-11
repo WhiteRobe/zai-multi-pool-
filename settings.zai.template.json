@@ -1,0 +1,21 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
+    "ANTHROPIC_AUTH_TOKEN": "YOUR_KEY_1",
+    "ZAI_AUTH_TOKENS": "YOUR_KEY_1,YOUR_KEY_2",
+    "CLAUDE_CODE_MAX_RETRIES": "3",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5.3-flash[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.4[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5.4[1m]",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "glm-5.4[1m]",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "512000",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "API_TIMEOUT_MS": "3000000",
+    "DISABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT": "0",
+    "ENABLE_PROMPT_CACHING_1H": "0"
+  },
+  "enabledPlugins": {
+    "statusline-zai@statusline-zai": true
+  }
+}

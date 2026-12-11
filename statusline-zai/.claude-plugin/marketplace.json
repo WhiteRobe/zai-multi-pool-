@@ -1,0 +1,13 @@
+{
+  "name": "statusline-zai",
+  "description": "Claude Code status line and multi-account failover for zai (GLM Coding Plan) sessions: model, context, generation speed, and plan quota",
+  "owner": {
+    "name": "statusline-zai"
+  },
+  "plugins": [
+    {
+      "name": "statusline-zai",
+      "source": "./"
+    }
+  ]
+}
