@@ -81,8 +81,38 @@ async function currentActiveKey($: EngineInterface): Promise<ZaiKey | undefined>
     const found = entries.find(k => k.id === activeId)
     if (found) return found
   }
-  const token = (await (authVar === 'ANTHROPIC_AUTH_TOKEN' ? $.env.get('ANTHROPIC_AUTH_TOKEN') : $.env.get('ANTHROPIC_API_KEY')))?.trim()
+  const token = (await readToken($))?.trim()
   return (token ? entries.find(k => k.token === token) : undefined) ?? entries[0]
+}
+
+const readToken = ($: EngineInterface): Promise<string | undefined> =>
+  authVar === 'ANTHROPIC_AUTH_TOKEN' ? $.env.get('ANTHROPIC_AUTH_TOKEN') : $.env.get('ANTHROPIC_API_KEY')
+
+const writeToken = ($: EngineInterface, token: string): Promise<{ deny?: string }> =>
+  authVar === 'ANTHROPIC_AUTH_TOKEN' ? $.env.set('ANTHROPIC_AUTH_TOKEN', token) : $.env.set('ANTHROPIC_API_KEY', token)
+
+/** Why the engine, or a hook above, kept the old key; undefined once the key is set. */
+async function putToken($: EngineInterface, token: string): Promise<string | undefined> {
+  try {
+    return (await writeToken($, token))?.deny
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
+/** The key the next request signs with: the session's own, put back when a
+ *  settings file's change made the engine apply the settings' env again. */
+async function requestKey($: EngineInterface): Promise<ZaiKey | undefined> {
+  const entries = await ensurePool($)
+  if (entries.length < 2) return undefined
+  const want = await currentActiveKey($)
+  if (!want) return undefined
+  const have = (await readToken($))?.trim()
+  if (have === want.token) return want
+  // A key outside the pool is a setting's own change: left alone.
+  const replaced = !have || entries.some(k => k.token === have)
+  if (replaced && !(await putToken($, want.token))) return want
+  return entries.find(k => k.token === have)
 }
 
 async function readStoredActiveId($: EngineInterface): Promise<string | null> {
@@ -106,18 +136,18 @@ function toast($: EngineInterface, text: string) {
   } catch {}
 }
 
+/** Switches the session to `target`: why the engine kept the old key, or undefined once switched. */
 async function switchTo(
   $: EngineInterface,
   target: ZaiKey,
   options: { persist?: boolean; toast?: string; clearCooldown?: boolean } = {},
-): Promise<void> {
+): Promise<string | undefined> {
   if (options.clearCooldown) cooldowns.delete(target.id)
-  const currentToken = (
-    await (authVar === 'ANTHROPIC_AUTH_TOKEN' ? $.env.get('ANTHROPIC_AUTH_TOKEN') : $.env.get('ANTHROPIC_API_KEY'))
-  )?.trim()
+  const currentToken = (await readToken($))?.trim()
   if (currentToken !== target.token) {
-    if (authVar === 'ANTHROPIC_AUTH_TOKEN') await $.env.set('ANTHROPIC_AUTH_TOKEN', target.token)
-    else await $.env.set('ANTHROPIC_API_KEY', target.token)
+    const refusal = await putToken($, target.token)
+    // To go on would draw one account and spend another's.
+    if (refusal) return refusal
   }
   await update($, active, () => target.id)
   await update($, quota, held => {
@@ -136,6 +166,7 @@ async function switchTo(
   })
   if (options.persist !== false) await writeStoredActiveId($, target.id)
   if (options.toast) toast($, options.toast)
+  return undefined
 }
 
 async function fetchOneKey($: EngineInterface, baseUrl: string | undefined, key: ZaiKey): Promise<QuotaWindow[] | null> {
@@ -228,11 +259,11 @@ async function refreshQuota(
       if (curState.blockedLabel !== null) {
         const picked = pickStickyAccount(entries, byId, cur.id, now, { requireKnownQuota: true })
         if (picked && picked.id !== cur.id) {
-          await switchTo($, picked, {
+          const refused = await switchTo($, picked, {
             persist: true,
             toast: `zai ${cur.name} ${curState.blockedLabel}，已自动切到 ${picked.name}`,
           })
-          for (const a of merged) a.isCurrent = a.id === picked.id
+          if (!refused) for (const a of merged) a.isCurrent = a.id === picked.id
         }
       }
     }
@@ -244,6 +275,7 @@ async function refreshQuota(
 
 async function poll($: EngineInterface) {
   if (!drawn) return
+  await requestKey($)
   const now = await $.clock.now()
   if (polledAt !== undefined && now - polledAt < QUOTA_EVERY_MS) return
   polledAt = now
@@ -374,7 +406,7 @@ export const register: Register = on => {
     const arg = (e.args ?? '').trim()
     const byId = await refreshQuota($, { autoSwitch: false, force: true })
     const now = await $.clock.now()
-    const cur = (await currentActiveKey($)) ?? entries[0]!
+    const cur = (await requestKey($)) ?? entries[0]!
 
     if (!arg || arg.toLowerCase() === 'status') {
       return { text: formatZaiTable(entries, byId, cur.id, now) }
@@ -402,7 +434,8 @@ export const register: Register = on => {
       return { text: `当前已经在使用 ${cur.name}。\n${formatZaiTable(entries, byId, cur.id, now)}` }
     }
 
-    await switchTo($, target, { persist: true, clearCooldown: true })
+    const refused = await switchTo($, target, { persist: true, clearCooldown: true })
+    if (refused) return { text: `没有切到 ${target.name}：${refused}\n${formatZaiTable(entries, byId, cur.id, now)}` }
     const st = accountLimitState(byId.get(target.id), now)
     const warn = st.blockedLabel ? `（注意：该号当前 ${st.blockedLabel}）` : ''
     const idPart = target.shortId ? ` (${target.shortId})` : ''
@@ -444,7 +477,7 @@ export const register: Register = on => {
     let confirmedAnyFull = false
 
     for (let attempt = 0; attempt < Math.max(1, entries.length); attempt++) {
-      const cur = entries.length > 1 ? await currentActiveKey($) : undefined
+      const cur = await requestKey($)
       if (cur) {
         tried.add(cur.id)
         originEntry ??= cur
@@ -489,19 +522,20 @@ export const register: Register = on => {
           requireKnownQuota: false,
           excludeIds: tried,
         })
+        let switched = false
         if (backup) {
           if (curState.blockedLabel !== null) {
             confirmedAnyFull = true
-            await switchTo($, backup, {
+            switched = !(await switchTo($, backup, {
               persist: true,
               toast: `zai ${cur.name} ${curState.blockedLabel}，已切到 ${backup.name} 重试`,
-            })
+            }))
           } else {
             speculativeFrom ??= cur
-            await switchTo($, backup, { persist: false })
+            switched = !(await switchTo($, backup, { persist: false }))
           }
-          continue
         }
+        if (switched) continue
       }
 
       if (failed && speculativeFrom && !confirmedAnyFull && originEntry && cur && cur.id !== originEntry.id) {

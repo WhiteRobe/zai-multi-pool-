@@ -687,6 +687,7 @@ describe('multi-account zai', () => {
       reports?: Record<string, unknown>
       failTokens?: Set<string>
       now?: number
+      denyEnvSet?: string
     } = {},
   ) {
     const envVars: Record<string, string | undefined> = {
@@ -708,8 +709,9 @@ describe('multi-account zai', () => {
 
     on('env.get', (_, e) => ({ value: envVars[e.name] }))
     on('env.set', (_, e) => {
+      if (opts.denyEnvSet) return { deny: opts.denyEnvSet }
       envVars[e.name] = e.value
-      return { value: undefined }
+      return { value: {} }
     })
     on('store.get', (_, e) => ({ value: storeMap[e.key] }))
     on('store.set', (_, e) => {
@@ -1018,5 +1020,83 @@ describe('multi-account zai', () => {
     )
     expect(table).toContain('5H满 恢复')
     await ui.unmount()
+  })
+
+  // A settings file changed under the session: the engine applied the settings'
+  // env again, and the configured key stands in place of the chosen one.
+  test('asks with the chosen key once the engine has put the configured one back', async ($, on) => {
+    const m = multiEngine($, on, {
+      storedActive: ID2,
+      failTokens: new Set([KEY1]),
+      reports: { [KEY1]: makeReport(0, 100), [KEY2]: makeReport(9, 46) },
+    })
+    await $.session.start(START)
+    await m.clock.settle()
+    m.envVars.ANTHROPIC_AUTH_TOKEN = KEY1
+
+    const chunks: TurnStepChunk[] = []
+    const run = (async () => {
+      for await (const c of $.turn.step({ turnId: 'u-1', index: 0, model: 'glm-5.4[1m]', messageCount: 1 })) {
+        chunks.push(c)
+      }
+    })()
+    await m.clock.advance(200)
+    await m.clock.advance(300)
+    await run
+
+    // #1 is used up and #2 is the session's: #2 alone is asked, and it answers.
+    expect(m.stepTokens).toEqual([KEY2])
+    expect(m.envVars.ANTHROPIC_AUTH_TOKEN).toBe(KEY2)
+    expect(chunks.some(c => c.kind === 'text' && c.text === 'ok')).toBe(true)
+  })
+
+  test('puts the chosen key back on its own while the line is drawn', async ($, on) => {
+    const m = multiEngine($, on, { storedActive: ID2 })
+    await $.session.start(START)
+    const ui = await $.ui.mount(HINT)
+    await m.clock.settle()
+    m.envVars.ANTHROPIC_AUTH_TOKEN = KEY1
+    await m.clock.advance(2_000)
+    expect(m.envVars.ANTHROPIC_AUTH_TOKEN).toBe(KEY2)
+    await ui.unmount()
+  })
+
+  test('/zai names the key the engine holds, having put the chosen one back', async ($, on) => {
+    const m = multiEngine($, on, { storedActive: ID2 })
+    await $.session.start(START)
+    await m.clock.settle()
+    m.envVars.ANTHROPIC_AUTH_TOKEN = KEY1
+    const again = await $.command.run({ command: 'zai', args: '2' })
+    expect(m.envVars.ANTHROPIC_AUTH_TOKEN).toBe(KEY2)
+    expect(again.text).toContain('当前已经在使用 #2')
+  })
+
+  test('claims no switch the engine refused', async ($, on) => {
+    const m = multiEngine($, on, { denyEnvSet: 'the organization holds this key' })
+    await $.session.start(START)
+    await m.clock.settle()
+    const sw = await $.command.run({ command: 'zai', args: '2' })
+    expect(sw.text).toContain('没有切到 #2')
+    expect(sw.text).toContain('the organization holds this key')
+    expect(m.envVars.ANTHROPIC_AUTH_TOKEN).toBe(KEY1)
+    expect(m.storeMap.activeKeyId).toBeUndefined()
+    const status = await $.command.run({ command: 'zai' })
+    expect(status.text).toContain('* #1 (11111111)')
+  })
+
+  test('leaves alone a key of its own that a setting put in place', async ($, on) => {
+    const m = multiEngine($, on, { storedActive: ID2 })
+    await $.session.start(START)
+    await m.clock.settle()
+    m.envVars.ANTHROPIC_AUTH_TOKEN = 'a-key-the-pool-never-knew.secret'
+    await $.command.run({ command: 'zai' })
+    const run = (async () => {
+      for await (const _ of $.turn.step({ turnId: 'u-1', index: 0, model: 'glm-5.4[1m]', messageCount: 1 })) {
+      }
+    })()
+    await m.clock.advance(200)
+    await m.clock.advance(300)
+    await run
+    expect(m.envVars.ANTHROPIC_AUTH_TOKEN).toBe('a-key-the-pool-never-knew.secret')
   })
 })
